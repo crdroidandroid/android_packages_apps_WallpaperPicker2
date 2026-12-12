@@ -61,6 +61,8 @@
             android:drawablePadding="@dimen/photos_carousel_padding"
             android:gravity="center_vertical|start"
             android:paddingHorizontal="@dimen/more_photos_button_padding"
+            android:paddingVertical="8dp"
+            android:minHeight="@dimen/touch_target_min_height"
             />
 
         <ViewStub

@@ -53,6 +53,7 @@ import androidx.fragment.app.commit
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.lifecycleScope
 import androidx.transition.Transition
+import androidx.window.embedding.ActivityEmbeddingController
 import com.android.customization.picker.clock.ui.view.ClockViewFactory
 import com.android.customization.picker.icon.ui.util.IconStyleViewUtil
 import com.android.systemui.customization.clocks.utils.ViewUtils.animateToAlpha
@@ -153,6 +154,11 @@ class CustomizationPickerFragment :
     private val startForResult =
         this.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {}
 
+    /** Side-by-side mode sizes the header via the motion scene, not [updateHeaderHeightConstraints]. */
+    private var isSideBySide = false
+
+    private var isEmbedded = false
+
     private val isDesktopUi by lazy {
         context?.applicationContext?.let { appContext ->
             BaseFlags.get(appContext).shouldShowDesktopUi(appContext)
@@ -238,6 +244,9 @@ class CustomizationPickerFragment :
         savedInstanceState: Bundle?,
     ): View {
         isMotionContainerInitialized = false
+        isEmbedded = isActivityEmbedded()
+        // Don't split again inside a pane that is already beside another activity.
+        isSideBySide = resources.getBoolean(R.bool.is_picker_side_by_side) && !isEmbedded
 
         // For desktop UI, use fragment_customization_picker2_desktop layout to make the whole page
         // scrollable, unlike mobile devices where only the bottom area scroll.
@@ -247,6 +256,8 @@ class CustomizationPickerFragment :
         val layoutResId =
             if (isDesktopUi) {
                 R.layout.fragment_customization_picker2_desktop
+            } else if (isSideBySide) {
+                R.layout.fragment_customization_picker2_land
             } else {
                 R.layout.fragment_customization_picker2
             }
@@ -318,6 +329,14 @@ class CustomizationPickerFragment :
             // navigation with the hint hidden reports a visible nav bar with a bottom inset of 0
             // for as long as it is in use, which would otherwise leave the toolbar unpadded.
             applyStatusBarInset(toolbarContainer = toolbarContainer, statusBarHeight = insets.top)
+            if (isSideBySide) {
+                val horizontalInsets =
+                    windowInsets.getInsets(
+                        WindowInsetsCompat.Type.systemBars() or
+                            WindowInsetsCompat.Type.displayCutout()
+                    )
+                view.setPadding(horizontalInsets.left, view.paddingTop, horizontalInsets.right, 0)
+            }
             if (!(insets.bottom == 0 && isVisible)) {
                 // We should do nothing in the case of "bottom inset 0 with nav bar visible".
                 // The event usually happens when the system dispatches an initial pass to reset the
@@ -329,7 +348,7 @@ class CustomizationPickerFragment :
                     navBarHeight = insets.bottom,
                 )
 
-                if (isMotionContainerInitialized && !isDesktopUi) {
+                if (isMotionContainerInitialized && !isDesktopUi && !isSideBySide) {
                     // Reconfigure motion container constraints if already initialized, to adjust
                     // for new insets (doing it only after it's initialized to avoid jumping if
                     // insets first arrive before the first initialization)
@@ -429,16 +448,29 @@ class CustomizationPickerFragment :
                 if (this@CustomizationPickerFragment.view == null) return@post
                 // Post to wait for the essential view dimensions to be obtained, to further
                 // calculate the motion scene dimensions.
-                if (!isDesktopUi) {
-                    updateHeaderHeightConstraints(
-                        pickerMotionContainer = pickerMotionContainer,
-                        wallpaperPickerEntry = view.requireViewById(R.id.wallpaper_picker_entry),
-                        previewLabelHeight =
-                            view.requireViewById<View>(R.id.label_placeholder).height,
-                        optionContainerHeight = optionContainer.height,
-                        packThemeSuggestedChip = packThemeSuggestedChip,
-                        bottomInset = optionContainer.paddingBottom,
-                    )
+                if (!isDesktopUi && !isSideBySide) {
+                    val entry: WallpaperPickerEntry =
+                        view.requireViewById(R.id.wallpaper_picker_entry)
+                    val updateConstraints = {
+                        updateHeaderHeightConstraints(
+                            pickerMotionContainer = pickerMotionContainer,
+                            wallpaperPickerEntry = entry,
+                            previewLabelHeight =
+                                view.requireViewById<View>(R.id.label_placeholder).height,
+                            optionContainerHeight = optionContainer.height,
+                            packThemeSuggestedChip = packThemeSuggestedChip,
+                            bottomInset = optionContainer.paddingBottom,
+                        )
+                    }
+                    updateConstraints()
+                    // No-op if the entry already captured its dimensions; it only fires once.
+                    entry.onDimensionsCaptured = {
+                        if (this@CustomizationPickerFragment.view != null) {
+                            updateConstraints()
+                            pickerMotionContainer.rebuildScene()
+                            pickerMotionContainer.requestLayout()
+                        }
+                    }
                 }
                 if (initialSelectedOption != null) {
                     // If initially on secondary screen, initiate the secondary screen and bind the
@@ -588,11 +620,10 @@ class CustomizationPickerFragment :
         packThemeSuggestedChip: PackThemeSuggestedChip?,
         bottomInset: Int,
     ) {
-        val isLargeScreenSingleDisplayPortrait = displayUtils.isLargeScreenSingleDisplayPortrait()
+        val keepWallpaperEntryExpanded = shouldKeepWallpaperEntryExpanded()
         val wallpaperPickerEntryExpandedHeight = wallpaperPickerEntry.expandedHeight
-        // Do not collapse the wallpaper entry when isLargeScreenSingleDisplayPortrait
         val wallpaperPickerEntryCollapsedHeight =
-            if (isLargeScreenSingleDisplayPortrait) wallpaperPickerEntryExpandedHeight
+            if (keepWallpaperEntryExpanded) wallpaperPickerEntryExpandedHeight
             else wallpaperPickerEntry.collapsedHeight
 
         val minCollapsedPreviewHeight =
@@ -639,12 +670,19 @@ class CustomizationPickerFragment :
             ?.constrainHeight(R.id.preview_header, expandedHeaderHeight)
     }
 
+    private fun shouldKeepWallpaperEntryExpanded(): Boolean =
+        displayUtils.isLargeScreenSingleDisplayPortrait() || isEmbedded
+
+    private fun isActivityEmbedded(): Boolean =
+        ActivityEmbeddingController.getInstance(requireContext())
+            .isActivityEmbedded(requireActivity())
+
     private fun setMotionLayoutOnTransitionCompleteListener(
         pickerMotionContainer: MotionLayout,
         wallpaperPickerEntry: WallpaperPickerEntry,
         packThemeSuggestedChip: PackThemeSuggestedChip?,
     ) {
-        val isLargeScreenSingleDisplayPortrait = displayUtils.isLargeScreenSingleDisplayPortrait()
+        val keepWallpaperEntryExpanded = shouldKeepWallpaperEntryExpanded()
         // Transition listener handle 2 things
         // 1. Expand and collapse the wallpaper entry
         // 2. Reset the transition and preview when transition back to the primary
@@ -654,16 +692,12 @@ class CustomizationPickerFragment :
 
                 override fun onTransitionCompleted(motionLayout: MotionLayout?, currentId: Int) {
                     if (currentId == R.id.expanded_header_primary) {
-                        // Do not collapse or expand the wallpaper entry when
-                        // isLargeScreenSingleDisplayPortrait is true
-                        if (!isLargeScreenSingleDisplayPortrait) {
+                        if (!keepWallpaperEntryExpanded) {
                             wallpaperPickerEntry.expand()
                             packThemeSuggestedChip?.animateToExpanded()
                         }
                     } else if (currentId == R.id.collapsed_header_primary) {
-                        // Do not collapse or expand the wallpaper entry when
-                        // isLargeScreenSingleDisplayPortrait is true
-                        if (!isLargeScreenSingleDisplayPortrait) {
+                        if (!keepWallpaperEntryExpanded) {
                             wallpaperPickerEntry.collapse()
                             packThemeSuggestedChip?.animateToCollapsed({})
                         }
